@@ -14,18 +14,100 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release binary
-        run: cargo build --release
+
       - name: Run unit tests
         run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: lechu-server-windows-x64
           path: target/release/lechu-server.exe
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: target/release/lechu-server.exe
+
+      - name: Sync code and Release to Gitee
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
+          GITEE_OWNER: lyfZhixing
+          GITEE_REPO: lechu-server
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:GITEE_TOKEN)) {
+            Write-Host "::notice::Secret GITEE_TOKEN is not set; skipping Gitee release sync."
+            exit 0
+          }
+
+          $ErrorActionPreference = "Stop"
+          $owner = $env:GITEE_OWNER
+          $repo = $env:GITEE_REPO
+          $tag = $env:RELEASE_TAG
+          $token = $env:GITEE_TOKEN
+          $filePath = "target/release/lechu-server.exe"
+
+          Write-Host "1. Syncing main branch and tag $tag to Gitee..."
+          $remote = "https://oauth2:${token}@gitee.com/${owner}/${repo}.git"
+          git push --force $remote "HEAD:refs/heads/main" "refs/tags/${tag}"
+
+          Write-Host "2. Creating or locating Gitee Release $tag..."
+          $releaseId = $null
+          try {
+            $existing = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/${owner}/${repo}/releases/tags/${tag}?access_token=${token}"
+            $releaseId = $existing.id
+            Write-Host "Found existing Gitee Release id=$releaseId"
+          } catch {
+            $body = @{
+              access_token     = $token
+              tag_name         = $tag
+              name             = $tag
+              body             = "乐触助手 Windows 绿色免安装版本（由 GitHub Actions 自动同步发布）。"
+              target_commitish = "main"
+            } | ConvertTo-Json -Depth 3
+
+            $created = Invoke-RestMethod -Method Post `
+              -Uri "https://gitee.com/api/v5/repos/${owner}/${repo}/releases" `
+              -Body ([Text.Encoding]::UTF8.GetBytes($body)) `
+              -ContentType "application/json; charset=utf-8"
+            $releaseId = $created.id
+            Write-Host "Created Gitee Release id=$releaseId"
+          }
+
+          if (-not $releaseId) {
+            throw "Failed to obtain Gitee Release ID for tag $tag"
+          }
+
+          Write-Host "3. Cleaning duplicate attachment (if any)..."
+          try {
+            $files = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/${owner}/${repo}/releases/${releaseId}/attach_files?access_token=${token}"
+            foreach ($f in $files) {
+              if ($f.name -eq "lechu-server.exe") {
+                Invoke-RestMethod -Method Delete -Uri "https://gitee.com/api/v5/repos/${owner}/${repo}/releases/${releaseId}/attach_files/$($f.id)?access_token=${token}" | Out-Null
+                Write-Host "Deleted old attachment id=$($f.id)"
+              }
+            }
+          } catch {
+            Write-Host "No existing attachments to clean."
+          }
+
+          Write-Host "4. Uploading $filePath to Gitee Release $releaseId..."
+          curl.exe --fail-with-body -sS -X POST `
+            "https://gitee.com/api/v5/repos/${owner}/${repo}/releases/${releaseId}/attach_files" `
+            -F "access_token=${token}" `
+            -F "file=@${filePath}"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to upload release attachment to Gitee"
+          }
+          Write-Host "Gitee Release $tag synced successfully."
