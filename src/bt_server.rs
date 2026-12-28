@@ -1,7 +1,7 @@
 use std::mem::{size_of, zeroed};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -14,6 +14,7 @@ use windows_sys::Win32::Networking::WinSock::{
 };
 
 use crate::input;
+use crate::monitor;
 use crate::protocol::{
     ClipboardPayload, HelloPayload, IncomingPacket, OutgoingPacket, TextPayload,
 };
@@ -31,7 +32,6 @@ const SERVICE_GUID: GUID = GUID {
     data4: [0x9e, 0x6f, 0x2c, 0x5d, 0x8a, 0x1f, 0x3b, 0x40],
 };
 
-/// 对应 Windows ws2bth.h 的 SOCKADDR_BTH（1 字节对齐，严格 30 字节）
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct SockAddrBth {
@@ -50,6 +50,31 @@ pub enum ServerEvent {
     Error(String),
 }
 
+/// 当前活跃客户端 Socket（由写锁保护，避免响应包与主动推送包交错）
+static ACTIVE_CLIENT: OnceLock<Mutex<Option<SOCKET>>> = OnceLock::new();
+
+fn active_client_lock() -> &'static Mutex<Option<SOCKET>> {
+    ACTIVE_CLIENT.get_or_init(|| Mutex::new(None))
+}
+
+pub fn is_client_connected() -> bool {
+    active_client_lock()
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
+/// 主动向已连接的手机端推送事件包（如剪贴板变更、前台软件变更）
+pub fn push_to_phone(pkt: &OutgoingPacket) -> bool {
+    let Ok(guard) = active_client_lock().lock() else {
+        return false;
+    };
+    let Some(sock) = *guard else {
+        return false;
+    };
+    send_packet_raw(sock, pkt).is_ok()
+}
+
 pub fn run_bluetooth_server(
     stop: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(ServerEvent) + Send + Sync>,
@@ -60,7 +85,6 @@ pub fn run_bluetooth_server(
         }
         if let Err(err) = run_once(&stop, &on_event) {
             on_event(ServerEvent::Error(err));
-            // 蓝牙未开启或适配器临时不可用时，3 秒后自动重试
             for _ in 0..30 {
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -172,9 +196,21 @@ fn run_rfcomm_loop(
             continue;
         }
 
+        if let Ok(mut g) = active_client_lock().lock() {
+            *g = Some(client);
+        }
+
         let peer_mac = format_bt_addr(peer_addr.bt_addr);
         on_event(ServerEvent::Connected(peer_mac));
+        monitor::push_current_active_app();
+
         handle_client(client, stop, on_event);
+
+        if let Ok(mut g) = active_client_lock().lock() {
+            if *g == Some(client) {
+                *g = None;
+            }
+        }
         unsafe { closesocket(client) };
         on_event(ServerEvent::Disconnected);
     }
@@ -265,7 +301,7 @@ fn handle_client(
         pending.extend_from_slice(&buf[..n as usize]);
         if pending.len() > MAX_LINE_BYTES {
             pending.clear();
-            let _ = send_packet(sock, &OutgoingPacket::err(0, "packet too large"));
+            let _ = push_to_phone(&OutgoingPacket::err(0, "packet too large"));
             continue;
         }
 
@@ -277,7 +313,7 @@ fn handle_client(
                 continue;
             }
             let resp = dispatch_line(trimmed, on_event);
-            if send_packet(sock, &resp).is_err() {
+            if !push_to_phone(&resp) {
                 return;
             }
         }
@@ -323,7 +359,7 @@ fn dispatch_line(
     }
 }
 
-fn send_packet(sock: SOCKET, pkt: &OutgoingPacket) -> Result<(), ()> {
+fn send_packet_raw(sock: SOCKET, pkt: &OutgoingPacket) -> Result<(), ()> {
     let line = pkt.to_line();
     let bytes = line.as_bytes();
     let mut offset = 0usize;

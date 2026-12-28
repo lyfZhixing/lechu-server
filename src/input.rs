@@ -1,8 +1,8 @@
 use std::mem::size_of;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -15,21 +15,32 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_RETURN, VK_V,
 };
 
+use crate::config;
 use crate::protocol::InputMode;
 
 const CF_UNICODETEXT: u32 = 13;
-/// 超过该 UTF-16 长度时，auto 模式切为剪贴板粘贴以提升长文本上屏速度
 const LONG_TEXT_CLIPBOARD_THRESHOLD: usize = 200;
 
-/// 全局托盘开关：true = 优先剪贴板粘贴；false = 优先 SendInput(KEYEVENTF_UNICODE)
-static PREFER_CLIPBOARD: AtomicBool = AtomicBool::new(false);
+/// 记录最近一次由本程序写入的剪贴板内容与时间，避免 WM_CLIPBOARDUPDATE 触发双向同步死循环
+static LAST_SELF_CLIPBOARD: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
 
-pub fn set_prefer_clipboard(prefer: bool) {
-    PREFER_CLIPBOARD.store(prefer, Ordering::Relaxed);
+fn mark_self_clipboard(text: &str) {
+    let lock = LAST_SELF_CLIPBOARD.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((text.to_string(), Instant::now()));
+    }
 }
 
-pub fn prefer_clipboard() -> bool {
-    PREFER_CLIPBOARD.load(Ordering::Relaxed)
+pub fn should_ignore_clipboard_event(text: &str) -> bool {
+    let lock = LAST_SELF_CLIPBOARD.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some((ref prev, at)) = *guard {
+            if at.elapsed() < Duration::from_millis(1800) && prev == text {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// 将文本输入到当前电脑焦点输入框
@@ -41,7 +52,8 @@ pub fn type_text(text: &str, mode: InputMode) -> Result<(), String> {
         InputMode::Unicode => false,
         InputMode::Clipboard => true,
         InputMode::Auto => {
-            prefer_clipboard() || text.encode_utf16().count() > LONG_TEXT_CLIPBOARD_THRESHOLD
+            config::prefer_clipboard()
+                || text.encode_utf16().count() > LONG_TEXT_CLIPBOARD_THRESHOLD
         }
     };
 
@@ -52,19 +64,20 @@ pub fn type_text(text: &str, mode: InputMode) -> Result<(), String> {
     }
 }
 
-/// 仅写入系统剪贴板（不模拟粘贴）
+/// 仅写入系统剪贴板（不模拟粘贴），标记防回环
 pub fn set_clipboard_only(text: &str) -> Result<(), String> {
+    mark_self_clipboard(text);
     write_clipboard_utf16(text)
 }
 
-/// 使用 Win32 SendInput + KEYEVENTF_UNICODE 直接注入字符：
-/// - 完整支持中文、英文、标点与 Emoji（UTF-16 代理对）
-/// - 不受当前输入法中英文状态影响
-/// - 不污染系统剪贴板
+/// 读取当前系统剪贴板文本（用于双向剪贴板同步）
+pub fn read_clipboard_text() -> Option<String> {
+    read_clipboard_utf16()
+}
+
 fn inject_unicode(text: &str) -> Result<(), String> {
     let mut inputs: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
 
-    // 统一换行符：\r\n -> \n
     let normalized = text.replace("\r\n", "\n");
     for ch in normalized.chars() {
         if ch == '\n' {
@@ -84,7 +97,6 @@ fn inject_unicode(text: &str) -> Result<(), String> {
         return Ok(());
     }
 
-    // 分批发送，避免单次事件队列溢出导致丢字
     const BATCH: usize = 64;
     for chunk in inputs.chunks(BATCH) {
         let sent = unsafe {
@@ -95,7 +107,7 @@ fn inject_unicode(text: &str) -> Result<(), String> {
             )
         };
         if sent == 0 {
-            return Err("SendInput failed (target window may be elevated/UIPI)".to_string());
+            return Err("SendInput failed (target window may require Administrator)".to_string());
         }
         if inputs.len() > BATCH {
             thread::sleep(Duration::from_millis(8));
@@ -104,9 +116,9 @@ fn inject_unicode(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 剪贴板粘贴模式：备份原剪贴板文本 → 写入新文本 → 模拟 Ctrl+V → 延时恢复原剪贴板
 fn paste_via_clipboard(text: &str) -> Result<(), String> {
     let backup = read_clipboard_utf16();
+    mark_self_clipboard(text);
     write_clipboard_utf16(text)?;
     thread::sleep(Duration::from_millis(15));
     send_ctrl_v()?;
@@ -114,6 +126,7 @@ fn paste_via_clipboard(text: &str) -> Result<(), String> {
     if let Some(prev) = backup {
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(220));
+            mark_self_clipboard(&prev);
             let _ = write_clipboard_utf16(&prev);
         });
     }

@@ -8,13 +8,19 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const SERVICE_UUID_STR: &str = "7b8f9c20-4d3e-4a1b-9e6f-2c5d8a1f3b40";
 
 /// 服务端支持的扩展能力清单（握手时告知手机端）
-pub const CAPABILITIES: &[&str] = &["text", "clipboard_set", "ping"];
+pub const CAPABILITIES: &[&str] = &[
+    "text",
+    "clipboard_set",
+    "clipboard_sync",
+    "active_app",
+    "ping",
+];
 
 /// 文本上屏模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputMode {
-    /// 默认：跟随 PC 端托盘设置（托盘默认 Unicode 直接注入，长文本自动切剪贴板）
+    /// 默认：跟随 PC 端托盘/面板设置
     Auto,
     /// 强制 Win32 SendInput(KEYEVENTF_UNICODE) 直接注入
     Unicode,
@@ -67,7 +73,7 @@ pub struct ClipboardPayload {
     pub text: String,
 }
 
-/// PC 端 → 手机端响应包（NDJSON）
+/// PC 端 → 手机端响应或主动推送包（NDJSON）
 #[derive(Debug, Serialize)]
 pub struct OutgoingPacket {
     pub v: u32,
@@ -127,6 +133,31 @@ impl OutgoingPacket {
             ok: false,
             error: Some(msg.into()),
             payload: None,
+        }
+    }
+
+    pub fn clipboard_sync(text: String) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            msg_type: "clipboard_sync",
+            id: 0,
+            ok: true,
+            error: None,
+            payload: Some(serde_json::json!({ "text": text })),
+        }
+    }
+
+    pub fn active_app(process: String, title: String) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            msg_type: "active_app",
+            id: 0,
+            ok: true,
+            error: None,
+            payload: Some(serde_json::json!({
+                "process": process,
+                "title": title,
+            })),
         }
     }
 

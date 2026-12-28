@@ -1,10 +1,13 @@
 [package]
 name = "lechu-server"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "乐触（Lechu）Windows 蓝牙伴侣助手：接收手机离线语音识别文本并直接上屏"
+description = "乐触（Lechu）Windows 蓝牙伴侣助手：语音中文上屏、双向剪贴板、前台软件感知"
 license = "MIT"
 repository = "https://github.com/lyfZhixing/lechu-server"
+
+[build-dependencies]
+winres = "0.1"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -12,6 +15,7 @@ serde_json = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
+    "Win32_Networking_WinHttp",
     "Win32_Devices_Bluetooth",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
