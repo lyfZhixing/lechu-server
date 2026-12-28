@@ -66,9 +66,15 @@ jobs:
           $releaseId = $null
           try {
             $existing = Invoke-RestMethod -Method Get -Uri "https://gitee.com/api/v5/repos/${owner}/${repo}/releases/tags/${tag}?access_token=${token}"
-            $releaseId = $existing.id
-            Write-Host "Found existing Gitee Release id=$releaseId"
+            if ($existing -and $existing.id) {
+              $releaseId = $existing.id
+              Write-Host "Found existing Gitee Release id=$releaseId"
+            }
           } catch {
+            Write-Host "Release $tag not found yet, will create."
+          }
+
+          if (-not $releaseId) {
             $body = @{
               access_token     = $token
               tag_name         = $tag
